@@ -1,0 +1,190 @@
+# Secure CI/CD pipeline for the DevSecOps study (Table 6.1).
+# Every third-party action is pinned to a full commit SHA, not a tag, because
+# tags can be moved (see the March 2026 trivy-action tag hijacking, CVE-2026-33634).
+name: secure-ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Test branches named tc-x* run the earlier gates in report-only mode so that the
+  # intentionally vulnerable build can reach staging for the DAST tests (TC-X01..X03).
+  REPORT_ONLY: ${{ startsWith(github.head_ref || github.ref_name, 'tc-x') }}
+
+jobs:
+  # ---------------------------------------------------------------- Stage 2
+  source-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (full history for secret scanning)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned, checksum-verified tools
+        run: bash scripts/install_tools.sh
+
+      - name: Secret scan (Gitleaks)
+        run: |
+          mkdir -p reports
+          EXIT=1; [ "$REPORT_ONLY" = "true" ] && EXIT=0
+          gitleaks git --config .gitleaks.toml --redact --verbose --no-banner \
+            --report-format json --report-path reports/gitleaks.json --exit-code "$EXIT" .
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt pytest==9.1.1 semgrep==1.179.0
+
+      - name: Unit tests
+        run: pytest -q tests
+
+      - name: Upload source-check reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: source-check-reports
+          path: reports/
+          retention-days: 30
+
+  # ---------------------------------------------------------------- Stages 3-7
+  build-scan-deploy:
+    needs: source-checks
+    runs-on: ubuntu-24.04
+    env:
+      APP_SECRET_KEY: ${{ secrets.APP_SECRET_KEY }}
+      IMAGE: demo:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check required configuration
+        run: |
+          if [ -z "$APP_SECRET_KEY" ]; then
+            echo "::error::Repository secret APP_SECRET_KEY is not set. Stopping before any deployment."
+            exit 1
+          fi
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install pinned, checksum-verified tools
+        run: |
+          bash scripts/install_tools.sh
+          pip install checkov==3.3.25
+
+      - name: SCA - full dependency report (all severities)
+        run: |
+          mkdir -p reports
+          trivy fs --scanners vuln --ignorefile .trivyignore.yaml --format json -o reports/sca.json app/
+          trivy fs --scanners vuln --ignorefile .trivyignore.yaml app/
+
+      - name: SCA gate - block on Critical (Table 6.1, stage 3)
+        run: |
+          EXIT=1; [ "$REPORT_ONLY" = "true" ] && EXIT=0
+          trivy fs --scanners vuln --severity CRITICAL --ignorefile .trivyignore.yaml --exit-code "$EXIT" app/
+
+      - name: SBOM (CycloneDX)
+        run: trivy fs --format cyclonedx -o reports/sbom.cdx.json app/
+
+      - name: Build container image
+        run: |
+          docker build -t "$IMAGE" .
+          echo "Image ID: $(docker image inspect --format '{{.Id}}' "$IMAGE")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Dockerfile misconfiguration scan (block on High/Critical)
+        run: |
+          EXIT=1; [ "$REPORT_ONLY" = "true" ] && EXIT=0
+          trivy config --format json -o reports/dockerfile.json Dockerfile
+          trivy config --severity HIGH,CRITICAL --exit-code "$EXIT" Dockerfile
+
+      - name: Image scan - full report
+        run: |
+          trivy image --scanners vuln --format json -o reports/image.json "$IMAGE"
+          trivy image --scanners vuln --severity HIGH,CRITICAL "$IMAGE"
+
+      - name: Image gate - block on fixable High/Critical (Table 6.1, stage 4)
+        run: |
+          EXIT=1; [ "$REPORT_ONLY" = "true" ] && EXIT=0
+          trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile .trivyignore.yaml --exit-code "$EXIT" "$IMAGE"
+
+      - name: Licence policy (block GPL-family and other restricted licences)
+        run: |
+          EXIT=1; [ "$REPORT_ONLY" = "true" ] && EXIT=0
+          trivy image --scanners license --pkg-types library --format json -o reports/licenses.json "$IMAGE"
+          trivy image --scanners license --pkg-types library --severity HIGH,CRITICAL --exit-code "$EXIT" "$IMAGE"
+
+      - name: IaC gate - public storage and open admin ports (Table 6.1, stage 5)
+        run: |
+          checkov -d infra -o json --soft-fail > reports/checkov-full.json || true
+          SOFT=""; [ "$REPORT_ONLY" = "true" ] && SOFT="--soft-fail"
+          checkov -d infra --compact $SOFT \
+            --check CKV_AWS_24,CKV_AWS_25,CKV_AWS_260,CKV_AWS_20,CKV_AWS_57,CKV2_AWS_6,CKV_AWS_53,CKV_AWS_54,CKV_AWS_55,CKV_AWS_56
+
+      - name: Build previous stable version (origin/main) for rollback
+        run: |
+          git worktree add /tmp/stable origin/main
+          docker build -q -t demo:stable /tmp/stable
+
+      - name: Deploy to ephemeral staging (Stage 6)
+        run: bash scripts/deploy_staging.sh "$IMAGE" demo:stable
+
+      - name: DAST baseline (ZAP, passive)
+        uses: zaproxy/action-baseline@6c5a007541891231cd9e0ddec25d4f25c59c9874 # v0.15.0
+        with:
+          target: http://localhost:8000
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: zap-baseline
+          cmd_options: "-a -j"
+
+      - name: DAST baseline gate (block on High)
+        run: |
+          cp report_json.json reports/zap-baseline.json
+          python3 scripts/gate_zap.py reports/zap-baseline.json "ZAP baseline"
+
+      - name: DAST full scan (ZAP, active) - tc-x* test branches only
+        if: env.REPORT_ONLY == 'true'
+        uses: zaproxy/action-full-scan@bee4e5be916301228d2b1b2dcad73aab6fa6a25b # v0.13.0
+        with:
+          target: http://localhost:8000
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: zap-full
+          cmd_options: "-j -m 2"
+
+      - name: DAST full scan summary
+        if: env.REPORT_ONLY == 'true'
+        run: |
+          cp report_json.json reports/zap-full.json
+          python3 scripts/gate_zap.py reports/zap-full.json "ZAP full scan"
+
+      - name: Upload build and scan reports (evidence, TC-N03)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-scan-reports
+          path: reports/
+          retention-days: 30
+
+  # ---------------------------------------------------------------- Stage 8
+  release:
+    needs: build-scan-deploy
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    environment: production   # requires reviewer approval (set up in repo settings)
+    steps:
+      - name: Record approved release
+        run: echo "Release of ${{ github.sha }} approved by a required reviewer." | tee -a "$GITHUB_STEP_SUMMARY"

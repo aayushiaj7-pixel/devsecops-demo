@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Results for {{ q }}</h2>
+<ul>{% for name, price in rows %}<li>{{ name }} - Rs. {{ price }}</li>{% endfor %}</ul>
+{% endblock %}

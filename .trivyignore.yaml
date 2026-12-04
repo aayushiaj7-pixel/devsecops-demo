@@ -1,0 +1,4 @@
+# Approved, time-boxed exceptions to the vulnerability gate.
+# Every entry needs a reason (statement) and an expiry date (expired_at).
+# Expired entries stop being honoured automatically. See test case TC-G03.
+vulnerabilities: []

@@ -1,0 +1,6 @@
+# Changes to the pipeline, security policies and allowlists need review from
+# the security owner. Replace the username below with your own (TC-G04).
+/.github/            @pkatke503-web
+/.gitleaks.toml      @Rahul-Kalshetti
+/.trivyignore.yaml   @bhosale-gaurav44
+/scripts/           

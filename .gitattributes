@@ -1,0 +1,4 @@
+# Keep Unix line endings so the scripts run on GitHub's Linux runners,
+# even when the repository is pushed from Windows.
+* text=auto eol=lf
+*.sh text eol=lf

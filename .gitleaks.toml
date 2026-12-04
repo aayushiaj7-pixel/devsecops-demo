@@ -1,0 +1,10 @@
+# Gitleaks configuration for the demo repository.
+# Keeps all of Gitleaks' built-in rules and adds one documented allowlist entry.
+title = "devsecops-demo gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known fake key used only by test case TC-S04 (approved by the security lead)"
+regexes = ['''AKIAJH7DC6B4J7WO5URO''']

@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block content %}
+<form action="/search" method="get"><input name="q" placeholder="Search products"><button>Search</button></form>
+<form action="/greet" method="get"><input name="name" placeholder="Your name"><button>Greet</button></form>
+<form action="/register" method="post"><input name="username" placeholder="Username"><input name="password" type="password" placeholder="Password"><button>Register</button></form>
+{% endblock %}
